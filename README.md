@@ -11,6 +11,8 @@ Esta guía explica cómo operar el entrenamiento distribuido en AWS EC2: un **ma
 | `mnist-worker-2` | Entrena con la mitad 1 del dataset (`WORKER_ID=1`) | 5002 | `python3 worker.py` |
 | `mnist-mlflow` | Servidor de tracking (servicio `systemd`, arranca solo) | 5000 | automático |
 
+El código está en `mnist_aws/`: `mnist_aws/app/` (Python) y `mnist_aws/terraform/` (infraestructura). Todos los comandos locales de esta guía entran a esa carpeta con `cd`.
+
 Los puertos 5000–5002 solo aceptan tráfico **entre las instancias** (security group con `self = true`). Por eso la interfaz de MLflow se abre desde tu PC con un túnel SSH (sección 5).
 
 ## Ruta rápida
@@ -29,10 +31,11 @@ Si la infraestructura ya existe y solo quieres lanzar un entrenamiento:
 
 ## 0. Variables de sesión
 
-Las IP públicas **cambian** cada vez que una instancia se apaga y se vuelve a encender, así que no las copies a mano: léelas de Terraform. Ejecuta este bloque en **cada terminal nueva**:
+Las IP públicas **cambian** cada vez que una instancia se apaga y se vuelve a encender, así que no las copies a mano: léelas de Terraform. Ejecuta este bloque en **cada terminal nueva**, desde la raíz del repositorio (la carpeta que contiene este README):
 
 ```bash
-cd ~/Desktop/mnistParalelizable/mnist_aws/terraform
+export REPO=$(pwd)            # raíz del repositorio
+cd "$REPO/mnist_aws/terraform"
 
 export KEY=~/.ssh/mnist_aws
 export MASTER=$(terraform output -json public_ips | jq -r '."mnist-master"')
@@ -43,16 +46,16 @@ export W1_PRIV=$(terraform output -json private_ips | jq -r '."mnist-worker-1"')
 export W2_PRIV=$(terraform output -json private_ips | jq -r '."mnist-worker-2"')
 export MLFLOW_URI=$(terraform output -raw mlflow_tracking_uri)
 
-cd ..   # queda en mnist_aws/
+cd "$REPO/mnist_aws"   # los comandos locales se ejecutan desde mnist_aws/
 echo "master=$MASTER w1=$W1 w2=$W2 mlflow=$MLFLOW_PUB uri=$MLFLOW_URI"
 ```
 
-> Si apagaste y encendiste alguna instancia, refresca primero las IP con `terraform apply -refresh-only` dentro de `terraform/`.
+> Si apagaste y encendiste alguna instancia, refresca primero las IP con `terraform apply -refresh-only` dentro de `mnist_aws/terraform/`.
 
 ## 1. Desplegar la infraestructura (solo la primera vez)
 
 ```bash
-cd ~/Desktop/mnistParalelizable/mnist_aws/terraform
+cd "$REPO/mnist_aws/terraform"
 terraform init
 terraform apply
 ```
@@ -65,10 +68,10 @@ ssh -i $KEY ubuntu@$MLFLOW_PUB 'curl -s localhost:5000/health; echo'
 
 ## 2. Actualizar los archivos en las instancias
 
-Hazlo cada vez que cambies algo en `app/`. **Actualiza siempre las tres máquinas a la vez**: master y workers comparten el protocolo de mensajes y la división del dataset definidos en `common.py`.
+Hazlo cada vez que cambies algo en `mnist_aws/app/`. **Actualiza siempre las tres máquinas a la vez**: master y workers comparten el protocolo de mensajes y la división del dataset definidos en `common.py`.
 
 ```bash
-cd ~/Desktop/mnistParalelizable/mnist_aws
+cd "$REPO/mnist_aws"   # scp copia la carpeta app/ relativa a esta ruta
 
 # 1. Copiar el código a master y workers
 for ip in $MASTER $W1 $W2; do
@@ -86,7 +89,7 @@ done; wait
 
 - El índice `whl/cpu` evita descargar PyTorch con CUDA (varios GB); las instancias no tienen GPU.
 - El `--extra-index-url` es necesario porque `mlflow-skinny` y `matplotlib` no están en el índice de PyTorch.
-- Si cambias la versión de `mlflow-skinny`, mantenla igual a `mlflow_version` en `terraform/variables.tf`.
+- Si cambias la versión de `mlflow-skinny`, mantenla igual a `mlflow_version` en `mnist_aws/terraform/variables.tf`.
 
 Para confirmar que una máquina tiene el código nuevo:
 
@@ -161,7 +164,7 @@ ssh -i $KEY -N -L 5000:localhost:5000 ubuntu@$MLFLOW_PUB
 O usa el comando ya armado por Terraform:
 
 ```bash
-$(cd terraform && terraform output -raw mlflow_ui_tunnel)
+$(cd "$REPO/mnist_aws/terraform" && terraform output -raw mlflow_ui_tunnel)
 ```
 
 - La terminal queda "colgada" sin mostrar nada: eso significa que el túnel está activo.
@@ -251,7 +254,7 @@ Para comparar ejecuciones, selecciona varios runs y pulsa **Compare**.
 Cuando termines, elimina la infraestructura para no consumir créditos (4 instancias):
 
 ```bash
-cd ~/Desktop/mnistParalelizable/mnist_aws/terraform
+cd "$REPO/mnist_aws/terraform"
 terraform destroy
 ```
 
