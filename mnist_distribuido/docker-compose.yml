@@ -3,16 +3,16 @@ services:
     build: .
     container_name: ubuntu_worker_1
     environment:
-      - PORT=5001
+      - PORT=5021
       - WORKER_ID=0
     ports:
-      - "5001:5001"
+      - "5021:5021"
 
   ubuntu_worker_2:
     build: .
     container_name: ubuntu_worker_2
     environment:
-      - PORT=5002
+      - PORT=5022
       - WORKER_ID=1
     ports:
-      - "5002:5002"
+      - "5022:5022"
