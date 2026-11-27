@@ -1,3 +1,5 @@
 torch
 torchvision
 numpy
+matplotlib
+mlflow-skinny==3.18.0

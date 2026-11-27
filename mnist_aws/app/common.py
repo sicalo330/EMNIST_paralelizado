@@ -1,6 +1,20 @@
 import pickle
 import struct
+
 import torch.nn as nn
+from torchvision import datasets, transforms
+
+# MNIST train set (60k) split: the first TRAIN_SIZE images are shared among the
+# workers for training; the remaining ones are a validation set for the master.
+TRAIN_SIZE = 55_000
+
+
+def mnist_dataset(train):
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.1307,), (0.3081,)),
+    ])
+    return datasets.MNIST(root="./data", train=train, download=True, transform=transform)
 
 
 class MNISTNet(nn.Module):
