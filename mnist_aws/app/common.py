@@ -4,20 +4,33 @@ import struct
 import torch.nn as nn
 from torchvision import datasets, transforms
 
-# MNIST train set (60k) split: the first TRAIN_SIZE images are shared among the
-# workers for training; the remaining ones are a validation set for the master.
-TRAIN_SIZE = 55_000
+# EMNIST "balanced": 47 classes (digits, uppercase and the lowercase letters that
+# do not look like their uppercase version), 112,800 train / 18,800 test images.
+EMNIST_SPLIT = "balanced"
+NUM_CLASSES = 47
+
+# Train set split: the first TRAIN_SIZE images are shared among the workers for
+# training; the remaining 12,800 are a validation set for the master.
+TRAIN_SIZE = 100_000
 
 
-def mnist_dataset(train):
+def upright(image):
+    """EMNIST images are stored transposed; flip them back to reading orientation."""
+    return image.transpose(1, 2)
+
+
+def emnist_dataset(train):
     transform = transforms.Compose([
         transforms.ToTensor(),
-        transforms.Normalize((0.1307,), (0.3081,)),
+        upright,
+        transforms.Normalize((0.1751,), (0.3332,)),
     ])
-    return datasets.MNIST(root="./data", train=train, download=True, transform=transform)
+    return datasets.EMNIST(
+        root="./data", split=EMNIST_SPLIT, train=train, download=True, transform=transform
+    )
 
 
-class MNISTNet(nn.Module):
+class EMNISTNet(nn.Module):
     def __init__(self):
         super().__init__()
         self.net = nn.Sequential(
@@ -26,7 +39,7 @@ class MNISTNet(nn.Module):
             nn.ReLU(),
             nn.Linear(128, 64),
             nn.ReLU(),
-            nn.Linear(64, 10),  # 10 clases: dígitos del 0 al 9
+            nn.Linear(64, NUM_CLASSES),
         )
 
     def forward(self, x):

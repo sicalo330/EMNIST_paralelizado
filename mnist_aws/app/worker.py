@@ -6,7 +6,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 
-from common import TRAIN_SIZE, MNISTNet, mnist_dataset, recv_msg, send_msg
+from common import TRAIN_SIZE, EMNISTNet, emnist_dataset, recv_msg, send_msg
 
 PORT = int(os.environ.get("PORT", 5001))
 WORKER_ID = int(os.environ.get("WORKER_ID", 0))
@@ -15,7 +15,7 @@ NUM_WORKERS = 2
 
 def load_data_shard(worker_id, num_workers):
     """This worker's slice of the training split (validation images excluded)."""
-    full_dataset = mnist_dataset(train=True)
+    full_dataset = emnist_dataset(train=True)
     shard_size = TRAIN_SIZE // num_workers
     start = worker_id * shard_size
     end = start + shard_size
@@ -55,9 +55,9 @@ def train_round(model, shard, config):
 
 
 def main():
-    print(f"[Worker {WORKER_ID}] Cargando su parte del dataset MNIST...", flush=True)
+    print(f"[Worker {WORKER_ID}] Cargando su parte del dataset EMNIST (balanced)...", flush=True)
     shard = load_data_shard(WORKER_ID, NUM_WORKERS)
-    model = MNISTNet()
+    model = EMNISTNet()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
