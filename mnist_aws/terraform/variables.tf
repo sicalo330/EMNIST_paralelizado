@@ -15,3 +15,14 @@ variable "ssh_public_key_path" {
   type        = string
   default     = "~/.ssh/mnist_aws.pub"
 }
+variable "mlflow_instance_type" {
+  description = "Instance type for the MLflow tracking server (free-plan eligible, 2 vCPU, 2 GB RAM)"
+  type        = string
+  default     = "t3.small"
+}
+
+variable "mlflow_version" {
+  description = "MLflow server version; keep it equal to mlflow-skinny in app/requirements.txt"
+  type        = string
+  default     = "3.18.0"
+}
