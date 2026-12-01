@@ -4,10 +4,16 @@ variable "aws_region" {
   default     = "us-east-2"
 }
 
-variable "instance_type" {
-  description = "Tipo de instancia EC2 (2 vCPU, 8 GB RAM)"
+variable "master_instance_type" {
+  description = "Master instance type (CPU: it only coordinates, averages weights and evaluates)"
   type        = string
   default     = "m7i-flex.large"
+}
+
+variable "worker_instance_type" {
+  description = "Worker instance type (g4dn.xlarge: NVIDIA T4 GPU + 125 GB local NVMe instance store)"
+  type        = string
+  default     = "g4dn.xlarge"
 }
 
 variable "ssh_public_key_path" {

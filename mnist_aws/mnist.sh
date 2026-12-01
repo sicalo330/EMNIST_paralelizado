@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Automates the distributed EMNIST workflow on AWS.
+# Automates the distributed ImageNet workflow on AWS (CPU master + GPU workers).
 #
 #   ./mnist.sh up <N>      Start everything with N workers: instances, Terraform,
-#                          code sync, dependencies, MLflow check and workers.
+#                          code sync, dependencies, GPU/NVMe/MLflow checks and workers.
+#   ./mnist.sh prepare     Build the chunked dataset in S3, once (DATASET_SOURCE=url|s3://|path;
+#                          default: Tiny ImageNet). Runs on the master, never on the laptop.
 #   ./mnist.sh tunnel      Open the MLflow UI tunnel (http://localhost:5000).
 #   ./mnist.sh train [R]   Run the master for R rounds (default 10).
 #   ./mnist.sh logs [I]    Follow the log of worker I (default 1).
@@ -19,7 +21,7 @@ TF_DIR="$SCRIPT_DIR/terraform"
 APP_DIR="$SCRIPT_DIR/app"
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10
           -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=30)
-PIP_INDEX=(--index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple)
+DEFAULT_DATASET_SOURCE="http://cs231n.stanford.edu/tiny-imagenet-200.zip"
 export AWS_PAGER=""
 
 log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -54,6 +56,8 @@ load_outputs() {
   WORKER_HOSTS=$(terraform output -raw worker_hosts)
   MLFLOW_PUB=$(terraform output -raw mlflow_public_ip)
   MLFLOW_URI=$(terraform output -raw mlflow_tracking_uri)
+  DATASET_URI=$(terraform output -raw dataset_uri)
+  WORKER_TYPE=$(terraform output -raw worker_instance_type)
   popd >/dev/null
   read -ra WORKERS <<<"$WORKERS_PUB"
   local expected
@@ -68,15 +72,30 @@ wait_ssh() {
   echo "    sin SSH: $ip"; return 1
 }
 
+# Retries because a worker may reboot once while installing a missing NVIDIA driver.
 wait_boot() {
-  rssh "$1" "cloud-init status --wait >/dev/null 2>&1; command -v pip3 >/dev/null"
+  local ip=$1 i
+  for i in $(seq 60); do
+    rssh "$ip" "cloud-init status --wait >/dev/null 2>&1; command -v pip3 >/dev/null" 2>/dev/null && return 0
+    sleep 10
+  done
+  echo "    sin arranque completo: $ip"; return 1
 }
 
 sync_node() {
   local ip=$1
   scp "${SSH_OPTS[@]}" -q -r "$APP_DIR" "ubuntu@$ip:~/" &&
-    rssh "$ip" "pip3 install -q ${PIP_INDEX[*]} -r app/requirements.txt >/tmp/pip.log 2>&1 || { tail -n 20 /tmp/pip.log; exit 1; }"
+    rssh "$ip" "pip3 install -q -r app/requirements.txt >/tmp/pip.log 2>&1 || { tail -n 20 /tmp/pip.log; exit 1; }"
 }
+
+# Workers on a GPU type must see CUDA from torch and have the local NVMe mounted.
+check_gpu_worker() {
+  rssh "$1" 'python3 -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" &&
+    mountpoint -q /mnt/nvme' ||
+    { echo "    $1: sin CUDA o sin /mnt/nvme (revisa nvidia-smi y systemctl status mount-nvme)"; return 1; }
+}
+
+is_gpu_type() { [[ "$WORKER_TYPE" =~ ^(g|p)[0-9] ]]; }
 
 LOCAL_HASH=""
 check_code() {
@@ -84,14 +103,14 @@ check_code() {
 }
 
 # Restart a worker in the background (so a fresh copy of the code is loaded)
-# and wait until it listens. The first start also downloads EMNIST.
+# and wait until it listens. Its shard is downloaded from S3 in the first round.
 start_worker() {
   local ip=$1
   # Two separate calls: if the start command were in the same remote shell,
   # pkill would match that shell's own command line and kill it.
   stop_worker "$ip"
   sleep 1
-  rssh "$ip" "cd app && nohup python3 worker.py > worker.log 2>&1 < /dev/null &"
+  rssh "$ip" "cd app && DATASET_URI=$DATASET_URI nohup python3 worker.py > worker.log 2>&1 < /dev/null &"
   rssh "$ip" 'for i in $(seq 300); do
       grep -q Escuchando app/worker.log 2>/dev/null && exit 0
       pgrep -f "[w]orker.py" >/dev/null || { tail -n 20 app/worker.log; exit 1; }
@@ -105,7 +124,7 @@ cmd_up() {
   local n=${1:-}
   [[ "$n" =~ ^[1-9][0-9]*$ ]] || die "Uso: $0 up <número de workers>   (ej: $0 up 4)"
 
-  log "1/7 Encendiendo instancias apagadas"
+  log "1/8 Encendiendo instancias apagadas"
   local ids
   ids=$(instance_ids stopped)
   if [[ -n "$ids" ]]; then
@@ -118,7 +137,7 @@ cmd_up() {
     ok "No había instancias apagadas"
   fi
 
-  log "2/7 Terraform con $n workers"
+  log "2/8 Terraform con $n workers"
   pushd "$TF_DIR" >/dev/null
   terraform plan -input=false -var "worker_count=$n" -out=tfplan.out >/dev/null
   local destroy
@@ -137,30 +156,39 @@ cmd_up() {
   ok "master=$MASTER  mlflow=$MLFLOW_PUB"
   ok "workers (${#WORKERS[@]}): $WORKERS_PUB"
 
-  log "3/7 Esperando SSH y el arranque de las máquinas"
+  log "3/8 Esperando SSH y el arranque de las máquinas"
   parallel wait_ssh "$MASTER" "$MLFLOW_PUB" "${WORKERS[@]}" || die "Alguna máquina no responde por SSH"
   parallel wait_boot "$MASTER" "${WORKERS[@]}" || die "Alguna máquina no terminó su arranque (pip3 no disponible)"
   ok "Todas responden"
 
-  log "4/7 Copiando código e instalando dependencias (master + workers)"
+  log "4/8 Copiando código e instalando dependencias (master + workers)"
   parallel sync_node "$MASTER" "${WORKERS[@]}" || die "Falló la copia o la instalación en alguna máquina"
   ok "Código y dependencias al día"
 
-  log "5/7 Verificando que todas tengan el mismo código que tu PC"
+  log "5/8 Verificando que todas tengan el mismo código que tu PC"
   LOCAL_HASH=$(cd "$APP_DIR" && sha256sum *.py requirements.txt)
   parallel check_code "$MASTER" "${WORKERS[@]}" || die "Código distinto en alguna máquina"
   ok "Código idéntico en las $(( ${#WORKERS[@]} + 1 )) máquinas"
 
-  log "6/7 Verificando MLflow"
+  log "6/8 Verificando GPU y disco NVMe local de los workers ($WORKER_TYPE)"
+  if is_gpu_type; then
+    parallel check_gpu_worker "${WORKERS[@]}" || die "Algún worker no tiene CUDA o /mnt/nvme"
+    ok "CUDA disponible y /mnt/nvme montado en los ${#WORKERS[@]} workers"
+  else
+    warn "$WORKER_TYPE no es un tipo GPU: los workers entrenarán en CPU"
+  fi
+
+  log "7/8 Verificando MLflow"
   rssh "$MLFLOW_PUB" 'for i in $(seq 36); do curl -sf localhost:5000/health >/dev/null && exit 0; sleep 5; done; exit 1' ||
     die "MLflow no responde. Revisa: ssh -i $KEY ubuntu@$MLFLOW_PUB 'sudo journalctl -u mlflow -n 30'"
   ok "MLflow responde"
 
-  log "7/7 Arrancando ${#WORKERS[@]} workers (la primera vez descargan EMNIST)"
+  log "8/8 Arrancando ${#WORKERS[@]} workers"
   parallel start_worker "${WORKERS[@]}" || die "Algún worker no arrancó (ver el log arriba)"
   ok "Todos los workers escuchan en el puerto 5001"
 
   log "Listo. Siguientes pasos:"
+  echo "    Solo la primera vez: $0 prepare   (sube el dataset a $DATASET_URI)"
   echo "    Terminal A:  $0 tunnel      (y abre http://localhost:5000)"
   echo "    Terminal B:  $0 train 10"
 }
@@ -174,13 +202,21 @@ cmd_train() {
   done
   (( missing == 0 )) || die "Hay workers caídos. Corre: $0 up ${#WORKERS[@]}"
 
-  local env="MLFLOW_TRACKING_URI=$MLFLOW_URI ROUNDS=$rounds WORKER_HOSTS=$WORKER_HOSTS"
+  local env="MLFLOW_TRACKING_URI=$MLFLOW_URI ROUNDS=$rounds WORKER_HOSTS=$WORKER_HOSTS DATASET_URI=$DATASET_URI"
   local var
   for var in LEARNING_RATE BATCH_SIZE LOCAL_EPOCHS; do
     [[ -n "${!var:-}" ]] && env+=" $var=${!var}"
   done
   log "Entrenando con ${#WORKERS[@]} workers, $rounds rondas"
   ssh -t "${SSH_OPTS[@]}" "ubuntu@$MASTER" "cd app && $env python3 master.py"
+}
+
+cmd_prepare() {
+  load_outputs
+  local source=${DATASET_SOURCE:-$DEFAULT_DATASET_SOURCE}
+  log "Preparando el dataset en $DATASET_URI desde $source (en el master)"
+  ssh -t "${SSH_OPTS[@]}" "ubuntu@$MASTER" \
+    "cd app && python3 prepare_dataset.py --source '$source' --dest '$DATASET_URI'"
 }
 
 cmd_tunnel() {
@@ -233,9 +269,10 @@ cmd_down() {
 case "${1:-}" in
   up)     shift; cmd_up "$@" ;;
   train)  shift; cmd_train "$@" ;;
+  prepare) cmd_prepare ;;
   tunnel) cmd_tunnel ;;
   logs)   shift; cmd_logs "$@" ;;
   status) cmd_status ;;
   down)   cmd_down ;;
-  *)      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *)      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
