@@ -232,6 +232,11 @@ resource "aws_instance" "master" {
   tags = {
     Name = "mnist-master"
   }
+
+  # A newer DLAMI release must not force the replacement of running nodes.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 resource "aws_instance" "workers" {
@@ -285,6 +290,10 @@ resource "aws_instance" "workers" {
 
   tags = {
     Name = each.value
+  }
+
+  lifecycle {
+    ignore_changes = [ami]
   }
 }
 
