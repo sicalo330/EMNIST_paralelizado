@@ -2,4 +2,7 @@ torch
 torchvision
 numpy
 matplotlib
+Pillow
+boto3
+torchinfo
 mlflow-skinny==3.18.0

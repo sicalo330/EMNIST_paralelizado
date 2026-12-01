@@ -4,17 +4,31 @@ import time
 
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
-from common import EMNISTNet, emnist_dataset, recv_msg, send_msg, shard_range
+from common import (
+    DATASET_URI,
+    ChunkDataset,
+    ImageNetCNN,
+    Store,
+    cpu_state_dict,
+    device_name,
+    fetch_chunks,
+    get_device,
+    load_manifest,
+    recv_msg,
+    send_msg,
+    shard_range,
+)
 
 # The worker only needs to know which port to listen on. Its shard of the
 # dataset and the hyperparameters are assigned by the master in every round,
 # so the same command works on every worker machine.
 PORT = int(os.environ.get("PORT", 5001))
+LOADER_PROCESSES = int(os.environ.get("LOADER_PROCESSES", min(4, os.cpu_count() or 1)))
 
 
-def train_one_epoch(model, loader, optimizer, criterion):
+def train_one_epoch(model, loader, optimizer, criterion, device):
     """Return the average loss and the accuracy over this epoch's batches."""
     model.train()
     total_loss = 0.0
@@ -22,6 +36,8 @@ def train_one_epoch(model, loader, optimizer, criterion):
     seen = 0
 
     for images, labels in loader:
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
         optimizer.zero_grad()
         outputs = model(images)
         loss = criterion(outputs, labels)
@@ -34,22 +50,60 @@ def train_one_epoch(model, loader, optimizer, criterion):
     return total_loss / seen, correct / seen
 
 
-def train_round(model, shard, config):
+def train_round(model, shard, config, device):
     """Train locally with the hyperparameters sent by the master."""
-    loader = DataLoader(shard, batch_size=config["batch_size"], shuffle=True)
+    loader = DataLoader(
+        shard,
+        batch_size=config["batch_size"],
+        shuffle=True,
+        num_workers=LOADER_PROCESSES,
+        pin_memory=device.type == "cuda",
+        # BatchNorm cannot train on a last batch of a single image.
+        drop_last=len(shard) > config["batch_size"],
+    )
     optimizer = optim.Adam(model.parameters(), lr=config["learning_rate"])
     criterion = nn.CrossEntropyLoss()
 
     loss, accuracy = 0.0, 0.0
     for _ in range(config["local_epochs"]):
-        loss, accuracy = train_one_epoch(model, loader, optimizer, criterion)
+        loss, accuracy = train_one_epoch(model, loader, optimizer, criterion, device)
     return loss, accuracy
 
 
+class ShardCache:
+    """Downloads this worker's shard the first time it is assigned (from S3 to the
+    local disk) and keeps it for the following rounds."""
+
+    def __init__(self):
+        self.key = None
+        self.dataset = None
+        self.num_classes = None
+        self.label = ""
+
+    def get(self, shard_index, num_shards):
+        if self.key != (shard_index, num_shards):
+            store = Store(DATASET_URI)
+            manifest = load_manifest(store)
+            total = manifest["splits"]["train"]["num_chunks"]
+            start, end = shard_range(shard_index, num_shards, total)
+            started = time.perf_counter()
+            samples = fetch_chunks(store, "train", range(start, end))
+            self.dataset = ChunkDataset(samples, train=True)
+            self.num_classes = len(manifest["classes"])
+            self.key = (shard_index, num_shards)
+            self.label = f"[Worker {shard_index + 1}/{num_shards}]"
+            print(
+                f"{self.label} Shard: chunks {start}-{end - 1} ({len(samples)} imágenes) "
+                f"listos en disco local en {time.perf_counter() - started:.1f}s",
+                flush=True,
+            )
+        return self.dataset
+
+
 def main():
-    print(f"[Worker :{PORT}] Cargando el dataset EMNIST (balanced)...", flush=True)
-    train_dataset = emnist_dataset(train=True)
-    model = EMNISTNet()
+    device = get_device()
+    hardware = device_name(device)
+    print(f"[Worker :{PORT}] Dispositivo de entrenamiento: {hardware}", flush=True)
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -61,6 +115,8 @@ def main():
         flush=True,
     )
 
+    cache = ShardCache()
+    model = None
     while True:
         conn, addr = server.accept()
         with conn:
@@ -69,16 +125,16 @@ def main():
                 continue
 
             config = message["config"]
-            start, end = shard_range(config["shard_index"], config["num_shards"])
-            shard = Subset(train_dataset, range(start, end))
-            label = f"[Worker {config['shard_index'] + 1}/{config['num_shards']}]"
+            shard = cache.get(config["shard_index"], config["num_shards"])
+            if model is None:
+                model = ImageNetCNN(cache.num_classes).to(device)
 
             model.load_state_dict(message["weights"])
             started = time.perf_counter()
-            loss, accuracy = train_round(model, shard, config)
+            loss, accuracy = train_round(model, shard, config, device)
             train_time_s = time.perf_counter() - started
             print(
-                f"{label} Imágenes {start}-{end - 1} ({len(shard)}) | "
+                f"{cache.label} {len(shard)} imágenes | {hardware} | "
                 f"{config['local_epochs']} época/s, lr={config['learning_rate']}, "
                 f"batch={config['batch_size']} | Loss: {loss:.4f} | "
                 f"Acc: {100 * accuracy:.2f}% | Tiempo: {train_time_s:.2f}s",
@@ -87,11 +143,13 @@ def main():
             send_msg(
                 conn,
                 {
-                    "weights": model.state_dict(),
+                    # On CPU, so the master can load them without CUDA.
+                    "weights": cpu_state_dict(model),
                     "loss": loss,
                     "accuracy": accuracy,
                     "train_time_s": train_time_s,
                     "num_samples": len(shard),
+                    "device": hardware,
                 },
             )
 

@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import socket
 import tempfile
 import time
@@ -9,14 +10,23 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
+from torchvision import transforms
 
 from common import (
-    EMNIST_SPLIT,
-    NUM_CLASSES,
-    TRAIN_SIZE,
-    EMNISTNet,
-    emnist_dataset,
+    DATASET_URI,
+    FEATURE_BLOCKS,
+    IMAGE_SIZE,
+    ChunkDataset,
+    ImageNetCNN,
+    Store,
+    class_display_names,
+    cpu_state_dict,
+    device_name,
+    fetch_chunks,
+    get_device,
+    load_manifest,
+    load_rgb,
     recv_msg,
     send_msg,
 )
@@ -66,12 +76,16 @@ HYPERPARAMS = {
     "local_epochs": int(os.environ.get("LOCAL_EPOCHS", 1)),
 }
 NUM_PREDICTION_SAMPLES = 5
+NUM_CLASS_EXAMPLES = 20
 CLASS_GRID_COLUMNS = 10
+NUM_FEATURE_MAP_IMAGES = 3
+CHANNELS_PER_BLOCK = 8
+LOADER_PROCESSES = int(os.environ.get("LOADER_PROCESSES", 2))
 
 # MLflow is configured only through environment variables, e.g.
 # MLFLOW_TRACKING_URI=http://<mlflow-private-ip>:5000
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI")
-MLFLOW_EXPERIMENT_NAME = os.environ.get("MLFLOW_EXPERIMENT_NAME", "emnist-distribuido")
+MLFLOW_EXPERIMENT_NAME = os.environ.get("MLFLOW_EXPERIMENT_NAME", "imagenet-distribuido")
 
 
 def setup_tracking():
@@ -127,21 +141,22 @@ def weighted_mean(results, key):
     return sum(res[key] * res["num_samples"] for res in results) / total
 
 
-def evaluate(model, dataset):
+def evaluate(model, dataset, device):
     """Loss, accuracy and per-image predictions of the model on a dataset."""
-    loader = DataLoader(dataset, batch_size=256, shuffle=False)
+    loader = DataLoader(dataset, batch_size=256, shuffle=False, num_workers=LOADER_PROCESSES)
     model.eval()
     total_loss = 0.0
     all_preds, all_labels = [], []
     with torch.no_grad():
         for images, labels in loader:
+            images, labels = images.to(device), labels.to(device)
             logits = model(images)
             total_loss += F.cross_entropy(logits, labels, reduction="sum").item()
             all_preds.append(logits.argmax(dim=1))
             all_labels.append(labels)
 
-    preds = torch.cat(all_preds)
-    labels = torch.cat(all_labels)
+    preds = torch.cat(all_preds).cpu()
+    labels = torch.cat(all_labels).cpu()
     return {
         "loss": total_loss / len(labels),
         "accuracy": (preds == labels).float().mean().item(),
@@ -150,69 +165,81 @@ def evaluate(model, dataset):
     }
 
 
-def confusion_matrix(preds, labels):
+def confusion_matrix(preds, labels, num_classes):
     """Rows are true classes, columns are predicted classes."""
-    flat = labels * NUM_CLASSES + preds
-    return torch.bincount(flat, minlength=NUM_CLASSES**2).reshape(NUM_CLASSES, NUM_CLASSES)
+    flat = labels * num_classes + preds
+    return torch.bincount(flat, minlength=num_classes**2).reshape(num_classes, num_classes)
 
 
-def plot_confusion_matrix(matrix, class_names):
+def plot_confusion_matrix(matrix, class_names, dataset_name):
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import LogNorm
 
-    # Log color scale: with 47 classes the diagonal (~400 per class) would
-    # otherwise hide the off-diagonal confusions. Zero cells stay blank.
+    # Log color scale: the diagonal would otherwise hide the off-diagonal
+    # confusions. Zero cells stay blank.
     masked = np.ma.masked_equal(matrix, 0)
     fig, ax = plt.subplots(figsize=(14, 12))
-    image = ax.imshow(masked, cmap="Blues", norm=LogNorm(vmin=1, vmax=matrix.max()))
+    image = ax.imshow(masked, cmap="Blues", norm=LogNorm(vmin=1, vmax=max(1, matrix.max())))
     fig.colorbar(image, ax=ax, label="Images (log scale)")
-    ax.set_xticks(range(len(class_names)), labels=class_names, fontsize=8)
-    ax.set_yticks(range(len(class_names)), labels=class_names, fontsize=8)
+    # Class names are only readable up to ~50 classes; beyond that the
+    # matrix is shown without per-class ticks (see the JSON for the values).
+    if len(class_names) <= 50:
+        ax.set_xticks(range(len(class_names)), labels=class_names, fontsize=7, rotation=90)
+        ax.set_yticks(range(len(class_names)), labels=class_names, fontsize=7)
     ax.set_xlabel("Predicted class")
     ax.set_ylabel("True class")
-    ax.set_title(f"Confusion matrix - EMNIST {EMNIST_SPLIT} (test set)")
+    ax.set_title(f"Confusion matrix - {dataset_name} (test set, {len(class_names)} classes)")
     ax.grid(False)
     fig.tight_layout()
     return fig
 
 
-def predict(model, dataset, indices):
+def predict(model, dataset, indices, class_names, device):
     """Return one prediction record per image index."""
     model.eval()
     records = []
     with torch.no_grad():
         for idx in indices:
             image, true_label = dataset[idx]
-            predicted = model(image.unsqueeze(0)).argmax(dim=1).item()
+            predicted = model(image.unsqueeze(0).to(device)).argmax(dim=1).item()
             records.append({
                 "index": idx,
                 "true": int(true_label),
-                "true_char": dataset.classes[int(true_label)],
+                "true_name": class_names[int(true_label)],
                 "predicted": predicted,
-                "predicted_char": dataset.classes[predicted],
+                "predicted_name": class_names[predicted],
             })
     return records
 
 
-def first_index_per_class(dataset):
-    return [int((dataset.targets == label).nonzero()[0]) for label in range(NUM_CLASSES)]
+def first_index_per_class(dataset, limit):
+    """Index of the first image of each class, for up to `limit` classes."""
+    first = {}
+    for idx, label in enumerate(dataset.targets):
+        first.setdefault(label, idx)
+    return [first[label] for label in sorted(first)[:limit]]
 
 
-def raw_image(dataset, idx, scale=4):
-    """Original 28x28 uint8 image (before normalization), upright and upscaled."""
-    image = dataset.data[idx].numpy().T  # EMNIST stores images transposed
-    return np.kron(image, np.ones((scale, scale), dtype=np.uint8))
+def raw_image(dataset, idx, scale=2):
+    """Image as the model sees it (resized and cropped, before normalization),
+    as an upscaled HxWx3 uint8 array."""
+    path, _ = dataset.samples[idx]
+    image = transforms.Compose([
+        transforms.Resize(IMAGE_SIZE + IMAGE_SIZE // 8),
+        transforms.CenterCrop(IMAGE_SIZE),
+    ])(load_rgb(path))
+    return np.asarray(image, dtype=np.uint8).repeat(scale, axis=0).repeat(scale, axis=1)
 
 
 def image_grid(images, columns, padding=4):
-    """Arrange equally sized images in a grid with a black border between them."""
-    height, width = images[0].shape
+    """Arrange equally sized RGB images in a grid with a black border between them."""
+    height, width, channels = images[0].shape
     rows = -(-len(images) // columns)
     grid = np.zeros(
-        (rows * (height + padding) + padding, columns * (width + padding) + padding),
+        (rows * (height + padding) + padding, columns * (width + padding) + padding, channels),
         dtype=np.uint8,
     )
     for i, image in enumerate(images):
@@ -222,15 +249,83 @@ def image_grid(images, columns, padding=4):
     return grid
 
 
+def safe_name(name):
+    return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")
+
+
 def record_name(rec):
-    # The label index keeps names unique on case-insensitive file systems (a vs A).
+    # The label index keeps names unique even if two classes share a short name.
     return (
-        f"class_{rec['true']:02d}_{rec['true_char']}"
-        f"_pred_{rec['predicted']:02d}_{rec['predicted_char']}"
+        f"class_{rec['true']:03d}_{safe_name(rec['true_name'])}"
+        f"_pred_{rec['predicted']:03d}_{safe_name(rec['predicted_name'])}"
     )
 
 
-def log_images(mlflow, test_dataset, class_records, sample_records):
+def activation_maps(model, image):
+    """Output of every convolutional block for one normalized image (C x H x W each)."""
+    activations = {}
+    hooks = [
+        getattr(model, block).register_forward_hook(
+            lambda _module, _inputs, output, block=block: activations.__setitem__(block, output)
+        )
+        for block in FEATURE_BLOCKS
+    ]
+    model.eval()
+    with torch.no_grad():
+        model(image.unsqueeze(0))
+    for hook in hooks:
+        hook.remove()
+    return {block: activations[block][0].cpu() for block in FEATURE_BLOCKS}
+
+
+def plot_activation_maps(original, activations, title):
+    """Original image on the left; for each block, the CHANNELS_PER_BLOCK most
+    active channels, so the shrinking resolution (32 -> 16 -> 8) is visible."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    rows = len(activations)
+    fig, axes = plt.subplots(
+        rows, CHANNELS_PER_BLOCK + 1, figsize=(2 * (CHANNELS_PER_BLOCK + 1), 2.2 * rows)
+    )
+    for ax in axes.flat:
+        ax.axis("off")
+    axes[0, 0].imshow(original)
+    axes[0, 0].set_title("input 3x64x64", fontsize=9)
+
+    for row, (block, maps) in enumerate(activations.items()):
+        strongest = maps.mean(dim=(1, 2)).argsort(descending=True)[:CHANNELS_PER_BLOCK]
+        for col, channel in enumerate(strongest.tolist(), start=1):
+            axes[row, col].imshow(maps[channel].numpy(), cmap="viridis")
+            axes[row, col].set_title(f"ch {channel}", fontsize=8)
+        channels, height, width = maps.shape
+        axes[row, 1].text(
+            -0.15, 0.5, f"{block}\n{channels}x{height}x{width}",
+            transform=axes[row, 1].transAxes, ha="right", va="center", fontsize=10,
+        )
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def log_activation_maps(mlflow, model, test_dataset, records, device):
+    import matplotlib.pyplot as plt
+
+    for rec in records:
+        image, _ = test_dataset[rec["index"]]
+        activations = activation_maps(model, image.to(device))
+        fig = plot_activation_maps(
+            raw_image(test_dataset, rec["index"], scale=1),
+            activations,
+            f"Activation maps - true: {rec['true_name']} | predicted: {rec['predicted_name']}",
+        )
+        mlflow.log_figure(fig, f"images/feature_maps/{record_name(rec)}.png")
+        plt.close(fig)
+
+
+def log_images(mlflow, test_dataset, class_records, sample_records, class_names):
     # One representative image per class, plus a grid with all of them in label order.
     for rec in class_records:
         mlflow.log_image(
@@ -251,7 +346,7 @@ def log_images(mlflow, test_dataset, class_records, sample_records):
 
     mlflow.log_dict(
         {
-            "class_order": "".join(test_dataset.classes),
+            "class_order": class_names,
             "class_examples": class_records,
             "random_samples": sample_records,
         },
@@ -259,10 +354,10 @@ def log_images(mlflow, test_dataset, class_records, sample_records):
     )
 
 
-def log_confusion_matrix(mlflow, matrix, class_names):
+def log_confusion_matrix(mlflow, matrix, class_names, dataset_name):
     import matplotlib.pyplot as plt
 
-    fig = plot_confusion_matrix(matrix.numpy(), class_names)
+    fig = plot_confusion_matrix(matrix.numpy(), class_names, dataset_name)
     mlflow.log_figure(fig, "evaluation/confusion_matrix.png")
     plt.close(fig)
     mlflow.log_dict(
@@ -281,10 +376,19 @@ def log_model_weights(mlflow, model):
         path = os.path.join(tmp_dir, "global_model_state_dict.pt")
         torch.save(model.state_dict(), path)
         mlflow.log_artifact(path, artifact_path="model")
-    mlflow.log_text(str(model), "model/architecture.txt")
+    mlflow.log_text(architecture_summary(model), "model/architecture.txt")
 
 
-def log_run_config(mlflow, model, val_size):
+def architecture_summary(model):
+    """Layer table with output shapes and parameters (torchinfo), or the plain repr."""
+    try:
+        from torchinfo import summary
+    except ImportError:
+        return str(model)
+    return str(summary(model, input_size=(1, 3, IMAGE_SIZE, IMAGE_SIZE), device="cpu", verbose=0))
+
+
+def log_run_config(mlflow, model, manifest, device):
     mlflow.set_tags({
         "architecture": "master-worker",
         "parallelism": "data-parallel",
@@ -300,31 +404,59 @@ def log_run_config(mlflow, model, val_size):
         "optimizer": "Adam",
         "loss_function": "CrossEntropyLoss",
         # Data
-        "train_samples": TRAIN_SIZE,
-        "val_samples": val_size,
+        "dataset": manifest["name"],
+        "dataset_uri": DATASET_URI,
+        "train_samples": manifest["splits"]["train"]["num_images"],
+        "train_chunks": manifest["splits"]["train"]["num_chunks"],
+        "val_samples": manifest["splits"]["val"]["num_images"],
+        "test_samples": manifest["splits"]["test"]["num_images"],
+        "image_size": f"3x{IMAGE_SIZE}x{IMAGE_SIZE}",
         # Model
-        "dataset": f"EMNIST {EMNIST_SPLIT}",
-        "num_classes": NUM_CLASSES,
-        "model": f"MLP 784-128-64-{NUM_CLASSES} (ReLU)",
+        "num_classes": len(manifest["classes"]),
+        "model": "CNN 3x[Conv3x3-BN-ReLU-MaxPool](32-64-128)-GAP-Linear",
         "num_parameters": sum(p.numel() for p in model.parameters()),
+        "master_device": device_name(device),
         "torch_version": torch.__version__,
     })
 
 
 def main():
     mlflow = setup_tracking()
-    global_model = EMNISTNet()
+    device = get_device()
+    store = Store(DATASET_URI)
+    manifest = load_manifest(store)
+    class_names = class_display_names(manifest)
+    num_classes = len(class_names)
+    train_chunks = manifest["splits"]["train"]["num_chunks"]
+    if train_chunks < len(WORKERS):
+        raise ValueError(
+            f"El dataset tiene {train_chunks} chunks de entrenamiento y hay {len(WORKERS)} "
+            "workers: cada worker necesita al menos un chunk."
+        )
+    print(
+        f"Dataset '{manifest['name']}': {num_classes} clases, "
+        f"{manifest['splits']['train']['num_images']} imágenes de entrenamiento "
+        f"repartidas en {train_chunks} chunks entre {len(WORKERS)} workers. "
+        f"Master en {device_name(device)}."
+    )
 
-    train_full = emnist_dataset(train=True)
-    val_dataset = Subset(train_full, range(TRAIN_SIZE, len(train_full)))
+    # The master only needs validation and test; the workers download their own shards.
+    val_dataset = ChunkDataset(
+        fetch_chunks(store, "val", range(manifest["splits"]["val"]["num_chunks"])), train=False
+    )
+    test_dataset = ChunkDataset(
+        fetch_chunks(store, "test", range(manifest["splits"]["test"]["num_chunks"])), train=False
+    )
+    global_model = ImageNetCNN(num_classes).to(device)
 
     with mlflow.start_run() if mlflow else nullcontext():
         if mlflow:
-            log_run_config(mlflow, global_model, len(val_dataset))
+            log_run_config(mlflow, global_model, manifest, device)
 
         for r in range(1, ROUNDS + 1):
             print(f"=== Ronda de entrenamiento paralelo {r}/{ROUNDS} ===")
-            global_weights = global_model.state_dict()
+            # Weights travel on CPU so that no machine needs CUDA to read them.
+            global_weights = cpu_state_dict(global_model)
             round_started = time.perf_counter()
 
             # Distribuir el trabajo en paralelo a los workers
@@ -339,8 +471,10 @@ def main():
             metrics = {"round_time_s": round_time_s}
             for idx, res in enumerate(results):
                 print(
-                    f"  Worker {idx + 1}/{len(WORKERS)} ({WORKERS[idx][0]}:{WORKERS[idx][1]}) -> "
-                    f"Loss: {res['loss']:.4f} | Acc: {100 * res['accuracy']:.2f}%"
+                    f"  Worker {idx + 1}/{len(WORKERS)} ({WORKERS[idx][0]}:{WORKERS[idx][1]}, "
+                    f"{res.get('device', '?')}) -> "
+                    f"Loss: {res['loss']:.4f} | Acc: {100 * res['accuracy']:.2f}% | "
+                    f"{res['train_time_s']:.1f}s"
                 )
                 metrics[f"worker_{idx}_loss"] = res["loss"]
                 metrics[f"worker_{idx}_accuracy"] = res["accuracy"]
@@ -355,7 +489,7 @@ def main():
 
             # Training metrics: sample-weighted mean of what the workers measured.
             # Validation metrics: the new global model on images no worker trains on.
-            val = evaluate(global_model, val_dataset)
+            val = evaluate(global_model, val_dataset, device)
             metrics.update({
                 "train_loss": weighted_mean(results, "loss"),
                 "train_accuracy": weighted_mean(results, "accuracy"),
@@ -374,38 +508,50 @@ def main():
                 mlflow.log_metrics(metrics, step=r)
                 if r == 1:
                     mlflow.log_params({
-                        f"worker_{idx}_train_samples": res["num_samples"]
+                        f"worker_{idx}_{key}": res[field]
                         for idx, res in enumerate(results)
+                        for key, field in (("train_samples", "num_samples"), ("device", "device"))
+                        if field in res
                     })
 
-        test_dataset = emnist_dataset(train=False)
-        test = evaluate(global_model, test_dataset)
-        matrix = confusion_matrix(test["preds"], test["labels"])
+        test = evaluate(global_model, test_dataset, device)
+        matrix = confusion_matrix(test["preds"], test["labels"], num_classes)
 
         print("\n=== Resultado final ===")
         print(f"  Train loss: {metrics['train_loss']:.4f} | Train acc: {100 * metrics['train_accuracy']:.2f}%")
         print(f"  Val loss:   {metrics['val_loss']:.4f} | Val acc:   {100 * metrics['val_accuracy']:.2f}%")
         print(f"  Test loss:  {test['loss']:.4f} | Test acc:  {100 * test['accuracy']:.2f}%")
+        print(f"  (Azar con {num_classes} clases: {100 / num_classes:.2f}%)")
 
-        sample_indices = random.sample(range(len(test_dataset)), NUM_PREDICTION_SAMPLES)
-        sample_records = predict(global_model, test_dataset, sample_indices)
+        sample_indices = random.sample(
+            range(len(test_dataset)), min(NUM_PREDICTION_SAMPLES, len(test_dataset))
+        )
+        sample_records = predict(global_model, test_dataset, sample_indices, class_names, device)
         print("\n--- Predicciones de prueba ---")
         for rec in sample_records:
             print(
-                f"Imagen #{rec['index']}: Clase real = '{rec['true_char']}' | "
-                f"La red dice que es = '{rec['predicted_char']}'"
+                f"Imagen #{rec['index']}: Clase real = '{rec['true_name']}' | "
+                f"La red dice que es = '{rec['predicted_name']}'"
             )
 
         if mlflow:
-            class_records = predict(global_model, test_dataset, first_index_per_class(test_dataset))
-            mlflow.log_param("test_samples", len(test_dataset))
+            class_records = predict(
+                global_model,
+                test_dataset,
+                first_index_per_class(test_dataset, NUM_CLASS_EXAMPLES),
+                class_names,
+                device,
+            )
             mlflow.log_metrics({"test_loss": test["loss"], "test_accuracy": test["accuracy"]})
-            log_confusion_matrix(mlflow, matrix, test_dataset.classes)
-            log_images(mlflow, test_dataset, class_records, sample_records)
+            log_confusion_matrix(mlflow, matrix, class_names, manifest["name"])
+            log_images(mlflow, test_dataset, class_records, sample_records, class_names)
+            log_activation_maps(
+                mlflow, global_model, test_dataset, class_records[:NUM_FEATURE_MAP_IMAGES], device
+            )
             log_model_weights(mlflow, global_model)
             print(
-                "\nRun registrado en MLflow "
-                "(parámetros, métricas, matriz de confusión, imágenes y modelo)."
+                "\nRun registrado en MLflow (parámetros, métricas, matriz de confusión, "
+                "imágenes, mapas de activación y modelo)."
             )
 
 
