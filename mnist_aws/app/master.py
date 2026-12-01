@@ -21,10 +21,41 @@ from common import (
     send_msg,
 )
 
-WORKERS = [
-    (os.environ.get("WORKER_1_HOST", "mnist-worker-1"), 5001),
-    (os.environ.get("WORKER_2_HOST", "mnist-worker-2"), 5002),
-]
+DEFAULT_WORKER_PORT = 5001
+
+
+def parse_workers():
+    """List of (host, port) for every worker.
+
+    WORKER_HOSTS holds any number of comma-separated workers, as "host" (uses
+    WORKER_PORT, 5001 by default) or "host:port" (needed when several workers
+    share one machine). Without it, the legacy two-worker variables
+    WORKER_1_HOST/WORKER_2_HOST (ports 5001/5002) are used.
+    """
+    hosts = os.environ.get("WORKER_HOSTS", "").strip()
+    if not hosts:
+        return [
+            (os.environ.get("WORKER_1_HOST", "mnist-worker-1"), 5001),
+            (os.environ.get("WORKER_2_HOST", "mnist-worker-2"), 5002),
+        ]
+
+    default_port = int(os.environ.get("WORKER_PORT", DEFAULT_WORKER_PORT))
+    workers = []
+    for entry in hosts.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        host, sep, port = entry.partition(":")
+        workers.append((host, int(port) if sep else default_port))
+
+    if not workers:
+        raise ValueError("WORKER_HOSTS no contiene ningún worker.")
+    if len(set(workers)) != len(workers):
+        raise ValueError(f"WORKER_HOSTS tiene workers repetidos: {hosts}")
+    return workers
+
+
+WORKERS = parse_workers()
 
 # Training configuration. The master is the single source of truth: it sends
 # these hyperparameters to every worker along with the global weights.
@@ -60,11 +91,13 @@ def setup_tracking():
     return mlflow
 
 
-def train_on_worker(worker_addr, global_weights):
+def train_on_worker(worker_addr, global_weights, shard_index):
     host, port = worker_addr
+    # The master assigns each worker its shard, so workers need no ID of their own.
+    config = {**HYPERPARAMS, "shard_index": shard_index, "num_shards": len(WORKERS)}
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.connect((host, port))
-        send_msg(sock, {"weights": global_weights, "config": HYPERPARAMS})
+        send_msg(sock, {"weights": global_weights, "config": config})
         response = recv_msg(sock)
     if response is None:
         raise RuntimeError(
@@ -74,11 +107,18 @@ def train_on_worker(worker_addr, global_weights):
     return response
 
 
-def average_weights(weights_list):
+def average_weights(weights_list, sample_counts):
+    """FedAvg: average of the workers' weights, weighted by their number of images.
+
+    With equally sized shards this is the plain mean; with uneven shards each
+    worker counts in proportion to the data it trained on.
+    """
+    total = sum(sample_counts)
     avg_state = {}
     for key in weights_list[0].keys():
-        stacked = torch.stack([w[key].float() for w in weights_list])
-        avg_state[key] = stacked.mean(dim=0)
+        avg_state[key] = sum(
+            w[key].float() * (count / total) for w, count in zip(weights_list, sample_counts)
+        )
     return avg_state
 
 
@@ -248,7 +288,7 @@ def log_run_config(mlflow, model, val_size):
     mlflow.set_tags({
         "architecture": "master-worker",
         "parallelism": "data-parallel",
-        "aggregation": "weight_averaging",
+        "aggregation": "fedavg_sample_weighted",
     })
     mlflow.log_params({
         # Distributed architecture
@@ -290,8 +330,8 @@ def main():
             # Distribuir el trabajo en paralelo a los workers
             with ThreadPoolExecutor(max_workers=len(WORKERS)) as executor:
                 futures = [
-                    executor.submit(train_on_worker, addr, global_weights)
-                    for addr in WORKERS
+                    executor.submit(train_on_worker, addr, global_weights, shard_index)
+                    for shard_index, addr in enumerate(WORKERS)
                 ]
                 results = [f.result() for f in futures]
 
@@ -299,7 +339,7 @@ def main():
             metrics = {"round_time_s": round_time_s}
             for idx, res in enumerate(results):
                 print(
-                    f"  Worker {idx} (puerto {WORKERS[idx][1]}) -> "
+                    f"  Worker {idx + 1}/{len(WORKERS)} ({WORKERS[idx][0]}:{WORKERS[idx][1]}) -> "
                     f"Loss: {res['loss']:.4f} | Acc: {100 * res['accuracy']:.2f}%"
                 )
                 metrics[f"worker_{idx}_loss"] = res["loss"]
@@ -307,7 +347,10 @@ def main():
                 metrics[f"worker_{idx}_train_time_s"] = res["train_time_s"]
 
             # Promediar pesos y actualizar modelo global
-            new_weights = average_weights([res["weights"] for res in results])
+            new_weights = average_weights(
+                [res["weights"] for res in results],
+                [res["num_samples"] for res in results],
+            )
             global_model.load_state_dict(new_weights)
 
             # Training metrics: sample-weighted mean of what the workers measured.

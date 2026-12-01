@@ -21,3 +21,13 @@ output "mlflow_ui_tunnel" {
   description = "Run locally, then open http://localhost:5000"
   value       = "ssh -i ~/.ssh/mnist_aws -N -L 5000:localhost:5000 ubuntu@${aws_instance.mlflow.public_ip}"
 }
+
+output "worker_hosts" {
+  description = "Value for WORKER_HOSTS on the master: workers' private IPs, in order"
+  value       = join(",", [for name in local.worker_names : aws_instance.nodes[name].private_ip])
+}
+
+output "worker_public_ips" {
+  description = "Workers' public IPs (SSH), in the same order as worker_hosts"
+  value       = [for name in local.worker_names : aws_instance.nodes[name].public_ip]
+}

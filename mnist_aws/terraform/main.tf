@@ -68,7 +68,10 @@ resource "aws_security_group" "mnist_sg" {
 }
 
 locals {
-  nodes = ["mnist-master", "mnist-worker-1", "mnist-worker-2"]
+  # mnist-master plus mnist-worker-1 .. mnist-worker-N. Existing names never
+  # change, so raising worker_count only creates the new instances.
+  worker_names = [for i in range(1, var.worker_count + 1) : "mnist-worker-${i}"]
+  nodes        = concat(["mnist-master"], local.worker_names)
 }
 
 resource "aws_instance" "nodes" {

@@ -17,3 +17,6 @@ data/
 
 # Local tooling
 .atl/
+
+# Terraform saved plans
+*.out

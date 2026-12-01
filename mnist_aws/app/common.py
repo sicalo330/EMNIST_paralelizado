@@ -14,6 +14,20 @@ NUM_CLASSES = 47
 TRAIN_SIZE = 100_000
 
 
+def shard_range(shard_index, num_shards, total=TRAIN_SIZE):
+    """[start, end) of the training images assigned to one shard.
+
+    Shards are contiguous and equally sized; the last shard also takes the
+    remainder so that every training image is used exactly once.
+    """
+    if num_shards < 1 or not 0 <= shard_index < num_shards:
+        raise ValueError(f"Shard inválido: índice {shard_index} de {num_shards}")
+    size = total // num_shards
+    start = shard_index * size
+    end = total if shard_index == num_shards - 1 else start + size
+    return start, end
+
+
 def upright(image):
     """EMNIST images are stored transposed; flip them back to reading orientation."""
     return image.transpose(1, 2)

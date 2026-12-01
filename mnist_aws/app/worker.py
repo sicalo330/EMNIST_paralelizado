@@ -6,20 +6,12 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 
-from common import TRAIN_SIZE, EMNISTNet, emnist_dataset, recv_msg, send_msg
+from common import EMNISTNet, emnist_dataset, recv_msg, send_msg, shard_range
 
+# The worker only needs to know which port to listen on. Its shard of the
+# dataset and the hyperparameters are assigned by the master in every round,
+# so the same command works on every worker machine.
 PORT = int(os.environ.get("PORT", 5001))
-WORKER_ID = int(os.environ.get("WORKER_ID", 0))
-NUM_WORKERS = 2
-
-
-def load_data_shard(worker_id, num_workers):
-    """This worker's slice of the training split (validation images excluded)."""
-    full_dataset = emnist_dataset(train=True)
-    shard_size = TRAIN_SIZE // num_workers
-    start = worker_id * shard_size
-    end = start + shard_size
-    return Subset(full_dataset, range(start, end))
 
 
 def train_one_epoch(model, loader, optimizer, criterion):
@@ -55,8 +47,8 @@ def train_round(model, shard, config):
 
 
 def main():
-    print(f"[Worker {WORKER_ID}] Cargando su parte del dataset EMNIST (balanced)...", flush=True)
-    shard = load_data_shard(WORKER_ID, NUM_WORKERS)
+    print(f"[Worker :{PORT}] Cargando el dataset EMNIST (balanced)...", flush=True)
+    train_dataset = emnist_dataset(train=True)
     model = EMNISTNet()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -64,8 +56,8 @@ def main():
     server.bind(("0.0.0.0", PORT))
     server.listen(1)
     print(
-        f"[Worker {WORKER_ID}] {len(shard)} imágenes de entrenamiento. "
-        f"Escuchando en el puerto {PORT}...",
+        f"[Worker :{PORT}] Escuchando en el puerto {PORT}. "
+        "El master le asignará su parte del dataset en cada ronda.",
         flush=True,
     )
 
@@ -76,16 +68,20 @@ def main():
             if message is None:
                 continue
 
-            model.load_state_dict(message["weights"])
             config = message["config"]
+            start, end = shard_range(config["shard_index"], config["num_shards"])
+            shard = Subset(train_dataset, range(start, end))
+            label = f"[Worker {config['shard_index'] + 1}/{config['num_shards']}]"
+
+            model.load_state_dict(message["weights"])
             started = time.perf_counter()
             loss, accuracy = train_round(model, shard, config)
             train_time_s = time.perf_counter() - started
             print(
-                f"[Worker {WORKER_ID}] Ronda terminada ({config['local_epochs']} época/s, "
-                f"lr={config['learning_rate']}, batch={config['batch_size']}) "
-                f"| Loss: {loss:.4f} | Acc: {100 * accuracy:.2f}% "
-                f"| Tiempo: {train_time_s:.2f}s",
+                f"{label} Imágenes {start}-{end - 1} ({len(shard)}) | "
+                f"{config['local_epochs']} época/s, lr={config['learning_rate']}, "
+                f"batch={config['batch_size']} | Loss: {loss:.4f} | "
+                f"Acc: {100 * accuracy:.2f}% | Tiempo: {train_time_s:.2f}s",
                 flush=True,
             )
             send_msg(
