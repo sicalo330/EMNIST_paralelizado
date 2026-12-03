@@ -19,6 +19,22 @@ Los datos nunca pasan por tu PC:
 - El NVMe local se borra al apagar la instancia, así que después de cada `down` + `up` los workers vuelven a descargar su shard (1–2 min dentro de AWS). El bucket S3 se conserva.
 - Para probar sin AWS, `DATASET_URI` también acepta un directorio local (ver la sección 8).
 
+### ImageNet-100 (100 clases, imágenes en resolución original)
+
+El bucket puede guardar varios datasets bajo prefijos distintos (`DATASET_PREFIX`). ImageNet-100 se descarga desde Kaggle **sin cuenta** (17.3 GB). Se prepara una sola vez, reduciendo cada imagen a 144 px de lado corto: el dataset baja a unos 2–3 GB y los workers ya no decodifican fotos grandes.
+
+```bash
+DATASET_PREFIX=imagenet100 \
+DATASET_SOURCE=https://www.kaggle.com/api/v1/datasets/download/ambityga/imagenet100 \
+PREPARE_ARGS="--resize 144 --name imagenet100" \
+./mnist.sh prepare            # en el master: descarga, reduce, empaqueta y sube (~30–60 min, una sola vez)
+
+DATASET_PREFIX=imagenet100 IMAGE_SIZE=64 ./mnist.sh train 5
+```
+
+- El master envía a los workers el dataset, la resolución (`IMAGE_SIZE`) y la arquitectura en cada ronda. No hace falta reiniciarlos para cambiar de dataset: cada worker descarga su shard nuevo y guarda la caché de cada dataset por separado.
+- El manifest recomienda entrenar a 128 px (8/9 de 144). `IMAGE_SIZE` la reemplaza: a 64 px, cada ronda es unas 4 veces más rápida.
+
 ## Arquitectura
 
 | Nodo | Rol | Puerto | Se ejecuta con |
@@ -27,16 +43,16 @@ Los datos nunca pasan por tu PC:
 | `mnist-worker-1` … `mnist-worker-N` (`g4dn.xlarge`, GPU T4) | Entrena con la parte del dataset que le asigna el master en cada ronda | 5001 | `python3 worker.py` |
 | `mnist-mlflow` | Servidor de tracking (servicio `systemd`, arranca solo) | 5000 | automático |
 
-El código está en `mnist_aws/`: `mnist_aws/app/` (Python) y `mnist_aws/terraform/` (infraestructura). Todos los comandos locales de esta guía entran a esa carpeta con `cd`.
+El código está en `imageNet_aws/`: `imageNet_aws/app/` (Python) y `imageNet_aws/terraform/` (infraestructura). Todos los comandos locales de esta guía entran a esa carpeta con `cd`.
 
 Los puertos 5000–5002 solo aceptan tráfico **entre las instancias** (security group con `self = true`). Por eso la interfaz de MLflow se abre desde tu PC con un túnel SSH (sección 5).
 
-## Ruta automática (`mnist_aws/mnist.sh`)
+## Ruta automática (`imageNet_aws/mnist.sh`)
 
 Un solo script hace todo el procedimiento de esta guía, con verificaciones en cada paso:
 
 ```bash
-cd mnist_aws
+cd imageNet_aws
 ./mnist.sh up 4        # enciende, crea/actualiza 4 workers, copia código, instala, verifica GPU/NVMe y arranca workers
 ./mnist.sh prepare     # SOLO la primera vez: el master sube el dataset a S3 (DATASET_SOURCE=... para otra fuente)
 ./mnist.sh tunnel      # (otra terminal) túnel a MLflow -> http://localhost:5000
@@ -75,7 +91,7 @@ Las IP públicas **cambian** cada vez que una instancia se apaga y se vuelve a e
 
 ```bash
 export REPO=$(pwd)            # raíz del repositorio
-cd "$REPO/mnist_aws/terraform"
+cd "$REPO/imageNet_aws/terraform"
 
 export KEY=~/.ssh/mnist_aws
 export MASTER=$(terraform output -json public_ips | jq -r '."mnist-master"')
@@ -87,17 +103,17 @@ export MLFLOW_PUB=$(terraform output -raw mlflow_public_ip)
 export MLFLOW_URI=$(terraform output -raw mlflow_tracking_uri)
 export DATASET_URI=$(terraform output -raw dataset_uri)       # s3://<bucket>/dataset
 
-cd "$REPO/mnist_aws"   # los comandos locales se ejecutan desde mnist_aws/
+cd "$REPO/imageNet_aws"   # los comandos locales se ejecutan desde imageNet_aws/
 echo "master=$MASTER workers=[$WORKERS_PUB] mlflow=$MLFLOW_PUB"
 echo "WORKER_HOSTS=$WORKER_HOSTS MLFLOW_URI=$MLFLOW_URI"
 ```
 
-> Si apagaste y encendiste alguna instancia, refresca primero las IP con `terraform apply -refresh-only` dentro de `mnist_aws/terraform/`. Ese mismo comando registra los outputs nuevos (`worker_hosts`, `worker_public_ips`) la primera vez que actualizas la configuración de Terraform.
+> Si apagaste y encendiste alguna instancia, refresca primero las IP con `terraform apply -refresh-only` dentro de `imageNet_aws/terraform/`. Ese mismo comando registra los outputs nuevos (`worker_hosts`, `worker_public_ips`) la primera vez que actualizas la configuración de Terraform.
 
 ## 1. Desplegar la infraestructura (solo la primera vez)
 
 ```bash
-cd "$REPO/mnist_aws/terraform"
+cd "$REPO/imageNet_aws/terraform"
 terraform init
 terraform apply
 ```
@@ -110,10 +126,10 @@ ssh -i $KEY ubuntu@$MLFLOW_PUB 'curl -s localhost:5000/health; echo'
 
 ## 2. Actualizar los archivos en las instancias
 
-Hazlo cada vez que cambies algo en `mnist_aws/app/`. **Actualiza siempre todas las máquinas a la vez**: master y workers comparten el protocolo de mensajes y la división del dataset definidos en `common.py`.
+Hazlo cada vez que cambies algo en `imageNet_aws/app/`. **Actualiza siempre todas las máquinas a la vez**: master y workers comparten el protocolo de mensajes y la división del dataset definidos en `common.py`.
 
 ```bash
-cd "$REPO/mnist_aws"   # scp copia la carpeta app/ relativa a esta ruta
+cd "$REPO/imageNet_aws"   # scp copia la carpeta app/ relativa a esta ruta
 
 # 1. Copiar el código a master y workers
 for ip in $MASTER $WORKERS_PUB; do
@@ -122,12 +138,12 @@ done
 
 # 2. Instalar o actualizar dependencias (solo si cambió requirements.txt)
 for ip in $MASTER $WORKERS_PUB; do
-  ssh -i $KEY ubuntu@$ip "pip3 install -q -r app/requirements.txt" &
+  ssh -i $KEY ubuntu@$ip "python3 -m pip install -q -r app/requirements.txt" &
 done; wait
 ```
 
 - Se instala el PyTorch normal de PyPI, que trae CUDA: los workers lo usan con la GPU, y en el master funciona igual sobre CPU.
-- Si cambias la versión de `mlflow-skinny`, mantenla igual a `mlflow_version` en `mnist_aws/terraform/variables.tf`.
+- Si cambias la versión de `mlflow-skinny`, mantenla igual a `mlflow_version` en `imageNet_aws/terraform/variables.tf`.
 
 Para confirmar que una máquina tiene el código nuevo:
 
@@ -204,7 +220,7 @@ ssh -i $KEY -N -L 5000:localhost:5000 ubuntu@$MLFLOW_PUB
 O usa el comando ya armado por Terraform:
 
 ```bash
-$(cd "$REPO/mnist_aws/terraform" && terraform output -raw mlflow_ui_tunnel)
+$(cd "$REPO/imageNet_aws/terraform" && terraform output -raw mlflow_ui_tunnel)
 ```
 
 - La terminal queda "colgada" sin mostrar nada: eso significa que el túnel está activo.
@@ -240,7 +256,11 @@ El master usa las **IP privadas** de los workers y de MLflow: el tráfico de ent
 | `MLFLOW_EXPERIMENT_NAME` | `imagenet-distribuido` | Experimento donde se guarda el run |
 | `ROUNDS` | `10` | Rondas de sincronización (enviar pesos → entrenar → promediar) |
 | `LOCAL_EPOCHS` | `1` | Épocas que entrena cada worker por ronda |
-| `LEARNING_RATE` | `0.001` | Tasa de aprendizaje de Adam |
+| `LEARNING_RATE` | `0.001` | Tasa de aprendizaje inicial de Adam |
+| `WEIGHT_DECAY` | `0.05` | *Weight decay* de AdamW: empuja los pesos hacia 0 para que el modelo no memorice con unos pocos pesos enormes (no se aplica a biases ni a BatchNorm) |
+| `AUGMENT` | `strong` | `strong`: recortes de tamaño y posición aleatorios, giro y cambios de brillo, contraste y color. `light`: recorte y giro. Más fuerte = más difícil memorizar, pero necesita más rondas |
+| `HIDDEN_UNITS` | `512` | Neuronas de la capa oculta (`Linear → ReLU`) entre las convoluciones y el clasificador; `0` la quita. El master se lo envía a los workers, así todos construyen el mismo modelo |
+| `LR_SCHEDULE` | `cosine` | `cosine`: el learning rate baja de `LEARNING_RATE` a casi 0 en la última ronda (pasos grandes al inicio, ajuste fino al final; se ve como métrica `learning_rate`). `constant`: no baja |
 | `BATCH_SIZE` | `64` | Tamaño de lote en los workers |
 
 Ejemplo con otros hiperparámetros:
@@ -278,10 +298,12 @@ En http://localhost:5000, cambia arriba a la izquierda de **GenAI** a **Model tr
 | Model metrics | `train_loss`, `train_accuracy`, `val_loss`, `val_accuracy` por ronda; `test_loss`, `test_accuracy`; métricas y tiempos por worker |
 | Artifacts → `evaluation/` | Matriz de confusión (PNG y JSON) |
 | Artifacts → `images/` | Un ejemplo de 20 clases, su grilla y las imágenes de las predicciones |
-| Artifacts → `images/feature_maps/` | **Mapas de activación**: para 3 imágenes de test, la imagen original y los 8 canales más activos de cada bloque convolucional (32x32 → 16x16 → 8x8) |
+| Artifacts → `images/feature_maps/` | **Mapas de activación**: para 3 imágenes de test, la imagen original y los 8 canales más activos de cada uno de los 4 bloques convolucionales (32x32 → 16x16 → 8x8 → 4x4) |
 | Artifacts → `model/` | Pesos del modelo global (`.pt`) y su arquitectura capa por capa |
 
-**Cómo leer los mapas de activación:** cada bloque aplica filtros de 3x3 que recorren toda la imagen con los mismos pesos. El `block1` responde a bordes y colores, conserva bastante detalle y produce mapas de 32x32. Cada `MaxPool` reduce la resolución a la mitad, así que los bloques siguientes ven regiones más grandes y responden a texturas y partes de objetos, con mapas de 16x16 y 8x8. A diferencia del MLP de EMNIST, que aplanaba la imagen en un vector, la CNN conserva la estructura espacial.
+**El modelo:** 4 bloques `Conv 3x3 → BatchNorm → ReLU → MaxPool` con 64, 128, 256 y 256 canales, después *global average pooling*, una capa oculta `Linear(256→512) → ReLU` (configurable con `HIDDEN_UNITS`), *dropout* (0.3) y una capa lineal de 200 clases (~1.2 M de parámetros). La capa oculta le permite al clasificador aprender **combinaciones no lineales** de las características convolucionales, no solo una suma ponderada. Cada worker **conserva el estado de su optimizador Adam entre rondas** (se reinicia solo en la ronda 1 de cada entrenamiento), y el master baja el learning rate ronda a ronda (`LR_SCHEDULE`).
+
+**Cómo leer los mapas de activación:** cada bloque aplica filtros de 3x3 que recorren toda la imagen con los mismos pesos. El `block1` responde a bordes y colores, conserva bastante detalle y produce mapas de 32x32. Cada `MaxPool` reduce la resolución a la mitad, así que los bloques siguientes ven regiones más grandes y responden a texturas y partes de objetos, con mapas de 16x16, 8x8 y 4x4. A diferencia del MLP de EMNIST, que aplanaba la imagen en un vector, la CNN conserva la estructura espacial.
 
 Para comparar ejecuciones, selecciona varios runs y pulsa **Compare**.
 
@@ -291,7 +313,7 @@ El código ya funciona con cualquier cantidad de workers. Para pasar de 2 a 3:
 
 ```bash
 # 1. Crear la instancia nueva (solo crea mnist-worker-3; no toca las existentes)
-cd "$REPO/mnist_aws/terraform"
+cd "$REPO/imageNet_aws/terraform"
 terraform plan  -var worker_count=3     # debe decir "1 to add" y "0 to destroy"
 terraform apply -var worker_count=3
 
@@ -302,7 +324,7 @@ cd "$REPO" && source <(sed -n '/^export REPO/,/^echo "WORKER_HOSTS/p' README.md)
 # 4. Levantar los 3 workers (sección 4) y correr el master (sección 6) sin cambios
 ```
 
-- Usa siempre el mismo `-var worker_count=N` en cada `terraform apply`; si lo omites, Terraform vuelve al valor por defecto (2) e intenta **borrar** los workers sobrantes. Para fijarlo, cambia el `default` de `worker_count` en `mnist_aws/terraform/variables.tf`.
+- Usa siempre el mismo `-var worker_count=N` en cada `terraform apply`; si lo omites, Terraform vuelve al valor por defecto (2) e intenta **borrar** los workers sobrantes. Para fijarlo, cambia el `default` de `worker_count` en `imageNet_aws/terraform/variables.tf`.
 - Con N workers, cada uno entrena 1/N de los chunks de entrenamiento. Si la división no es exacta, el último recibe el resto, y el master pondera el promedio por la cantidad de imágenes de cada worker (FedAvg).
 - Si cambias N, cada worker descarga su nuevo shard en la primera ronda.
 - Cada worker suma una instancia `g4dn.xlarge` al costo y 4 vCPU a la cuota de GPU.
@@ -330,7 +352,7 @@ cd "$REPO" && source <(sed -n '/^export REPO/,/^echo "WORKER_HOSTS/p' README.md)
 Al final de cada sesión, `./mnist.sh down` detiene las instancias (el bucket S3 y los runs de MLflow se conservan). Al final del curso, elimina la infraestructura para no consumir créditos (master, workers y MLflow):
 
 ```bash
-cd "$REPO/mnist_aws/terraform"
+cd "$REPO/imageNet_aws/terraform"
 terraform destroy
 ```
 
